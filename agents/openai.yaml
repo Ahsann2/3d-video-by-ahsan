@@ -1,0 +1,15 @@
+interface:
+  display_name: 3D Video
+  short_description: Video 3D rinci, toon outline, dan anotasi bersih
+  default_prompt: Gunakan $3d-video untuk membuat video 3D sangat rinci hingga tiga
+    menit, dengan toon shading, outline, SFX, dan anotasi goresan yang bersih sesuai
+    kebutuhan.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

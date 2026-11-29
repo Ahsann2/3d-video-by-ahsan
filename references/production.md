@@ -1,0 +1,153 @@
+# Production and native assembly
+
+## Contents
+
+- [Timeline and job setup](#timeline-and-job-setup)
+- [Full native frames](#full-native-frames)
+- [Cropped native layers](#cropped-native-layers)
+- [Annotation indexing](#annotation-indexing)
+- [Audio](#audio)
+- [Render checkpoints](#render-checkpoints)
+- [Assembly and verification](#assembly-and-verification)
+- [Recoverable delivery](#recoverable-delivery)
+
+## Timeline and job setup
+
+Use Python with Pillow and NumPy plus FFmpeg/ffprobe. Use a compatible Blender build for scene generation. Keep environment-specific runtimes outside the skill and output/source bundle. Detect their actual capabilities.
+
+Initialize a fresh directory; initialization refuses to overwrite an existing job:
+
+```bash
+python /path/to/3d-video/scripts/video_pipeline.py init /absolute/job --title "Gear mechanism" --seconds 90 --fps 30 --width 1080 --height 1920
+```
+
+Edit `job.json` to reflect the actual render and audio inputs. The helper accepts duration greater than zero and at most 180 seconds, integer FPS 1–120, and even native pixel dimensions. Duration multiplied by FPS must be an integer. Use 30 fps unless another rate is requested/justified. The standalone annotation helper also supports rational FPS; use an appropriate alternative compositor for those rates, without silently rounding.
+
+Number beauty/layer frames from 1 throughN. Time for render frame `n` is `(n-1)/fps`. Number annotation frames from 0 throughN−1. Keep one mapping between these conventions.
+
+Default job structure:
+
+```json
+{
+  "schema_version": 1,
+  "title": "Gear mechanism",
+  "video": {"duration_seconds": 90, "fps": 30, "width": 1080, "height": 1920},
+  "look": {"shading": "toon", "outlines": true, "detail": "hero"},
+  "source": {"mode": "sequence", "pattern": "frames/beauty/frame_{frame:06d}.png"},
+  "audio": {"mode": "sfx_only", "path": "audio/sfx.wav"},
+  "annotations": {"pattern": null, "frame_offset": -1}
+}
+```
+
+The look fields record intent; they do not turn an unqualified render into a finished toon scene. Create the actual Blender materials/lines and inspect them.
+
+## Full native frames
+
+Use display-ready opaque RGB/RGBA PNGs with exactly the requested dimensions and numbering. Do not bake editorial text or progress marks into the beauty render. The assembler rejects wrong dimensions and transparent full frames rather than silently resizing or flattening them to an arbitrary color.
+
+Use appropriate scene-linear EXR workflows when recombining lighting passes. The bundled assembler is deliberately a display-ready PNG compositor. Do not feed linear EXR through it or apply AgX/color transforms twice. Confirm color management when changing render pipelines.
+
+## Cropped native layers
+
+Use this route only when fixed-camera plates are valid. Render the background and moving layer with matching camera, lens, lighting, world, color transform, native dimensions and source version. Include required shadows/reflections/depth. A crop saves empty pixels; it is not a lower-resolution render.
+
+Example two-shot source block for a 60-second job:
+
+```json
+{
+  "mode": "layers",
+  "shots": [
+    {
+      "first": 1, "last": 1620,
+      "background": "frames/background/scene.png",
+      "layer_pattern": "frames/foreground/frame_{frame:06d}.png"
+    },
+    {
+      "first": 1621, "last": 1800,
+      "background": "frames/background/closing.png",
+      "intentional_hold": "Deliberate closing landscape"
+    }
+  ]
+}
+```
+
+Every shot must cover an inclusive frame range in order, without gaps/overlap. Give a static plate-only shot an explicit `intentional_hold` reason. Avoid static padding in the actual film.
+
+Each moving PNG needs a matching JSON sidecar, or an explicit `metadata_pattern` in the shot. Example:
+
+```json
+{
+  "base_resolution": [1080, 1920],
+  "pixel_scale": 1,
+  "bbox_top_left": [160, 704, 1080, 1920],
+  "alpha_mode": "straight",
+  "composite_feather_pixels": 0,
+  "source_fingerprint": "actual-source-and-settings-fingerprint"
+}
+```
+
+Coordinates use top-left image origin, with exclusive right/bottom edges. The PNG must equal the box width/height, and the box must lie within the native frame. Use straight/unassociated alpha. Deliberately convert premultiplied inputs in the appropriate color space before using this helper.
+
+The helper checks any supplied fingerprint for consistency per layer pattern and accepts an explicit expected `source_fingerprint` on a shot. Generate real fingerprints from scene/assets/settings, not a decorative placeholder string.
+
+Only use outer feathering for a qualified overlapping opaque crop against the matching plate. Do not feather visible subjects/shadows or use it to conceal mismatched scene geometry. Include effect extents and cast-shadow bounds; inspect all chunk boundaries and heavy late frames.
+
+## Annotation indexing
+
+Keep clean and annotated masters separate. The clean variant does not load annotations. For annotations generated by `stroke_annotations.py`:
+
+```json
+{
+  "pattern": "frames/annotations/frame_{frame:06d}.png",
+  "frame_offset": -1
+}
+```
+
+This maps beauty frame 1 to annotation frame 0. Use offset 0 only if the annotation sequence was intentionally renamed to 1..N. Supply a transparent native-size PNG for every inactive frame too; missing annotation frames are errors, not a reason to hold the last image. Check before/mid/complete/exit frames and scene cuts after compositing.
+
+Generate SVGs with the annotation helper and rasterize them using an available verified renderer. Its optional direct PNG route requires CairoSVG. Inkscape or a suitable frame-driven web renderer can be used when available. Keep dimensions and alpha unchanged. See [hybrid-annotations.md](hybrid-annotations.md) for exact schema and alternatives.
+
+## Audio
+
+Default to `audio.mode: "sfx_only"` with an intentionally mixed WAV. Use `"none"` for requested silence. Use `"voiceover"` only for an explicitly requested narration/mixed-voice track. The mode is declared provenance, not speech recognition.
+
+Match audio length to the exact video timeline before assembly. The helper rejects a materially different duration instead of silently looping, cutting or padding. Mix suitable fades yourself. It uses the intended full audio input in a separate mux stage; frame-limiting the visual render must not truncate audio.
+
+Use [FFmpeg's official stream-selection and option documentation](https://ffmpeg.org/ffmpeg.html) for argument scope and explicit `-map` behavior. Use [official filter documentation](https://ffmpeg.org/ffmpeg-filters.html) for audio measurement/mixing and any alternative overlay filters. Do not claim that a measured peak proves pleasant sound.
+
+## Render checkpoints
+
+Render representative stills and short moving sections before committing to a long sequence. Include heavy late effects, reflective surfaces, dense linework and component extremes in timing estimates. Keep the measured settings and an honest estimate range.
+
+For headless automation, use an explicit threads limit and error exit code:
+
+```bash
+blender --background --threads 3 --python-exit-code 1 --python /absolute/job/source/scene.py -- <reviewed-job-arguments>
+```
+
+The example is a command shape, not a promise that an arbitrary scene accepts those arguments. Read/adapt the actual scene entry point. Verify expected output existence/full decode, not only process exit. Detect denoiser and render-device availability; some builds support Cycles/Freestyle while lacking OpenImageDenoise.
+
+Keep numbered frames, source fingerprints, simulations, settings and logs. Resume only verified complete compatible files. Do not edit a frozen pass midway without invalidating its affected range. Store expensive checkpoints durably when workspace loss would make faithful reproduction costly.
+
+## Assembly and verification
+
+```bash
+python /path/to/3d-video/scripts/video_pipeline.py assemble /absolute/job/job.json --variant clean --threads 3
+python /path/to/3d-video/scripts/video_pipeline.py assemble /absolute/job/job.json --variant annotated --threads 3
+```
+
+The second command is optional and requires the configured transparent annotation sequence. Both encode from native source frames. The helper uses H.264/yuv420p, explicit CFR timing and BT.709 metadata, then muxes AAC stereo 48k audio when configured. It adds no editorial graphics. Choose a new output name or deliberately pass `--overwrite` when replacing a job output; input frames remain untouched.
+
+Verification checks actual decoded frame count, duration, dimensions, rate, format and required audio, followed by a full decode. It saves a hash/metadata report under `qa/`. Run separately for an existing output with:
+
+```bash
+python /path/to/3d-video/scripts/video_pipeline.py verify /absolute/job/job.json /absolute/job/output/clean.mp4 --report /absolute/job/qa/clean-verification.json
+```
+
+[ffprobe's official documentation](https://ffmpeg.org/ffprobe.html) describes machine-readable stream/format output and frame-count inspection. These checks verify media integrity, not engineering truth or visual quality. Inspect the actual compressed frames and relevant motion transitions as described in [quality-gates.md](quality-gates.md).
+
+## Recoverable delivery
+
+Save the actual final MP4 and requested variants. Keep `.blend`, authored code, references, source records, packed/relative textures and essential caches together. Verify relative VDB/texture links in the saved project. Include rendered layers when useful for later text/audio edits and practical to retain; never silently omit an essential external dependency.
+
+Keep source-file hashes and a manifest for large bundles. Exclude runtime binaries, unrelated files, credentials, temporary transfer details and test fixtures. Follow the active persistent-file workflow for final artifacts; a chat download link alone is not durable saving.
